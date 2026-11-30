@@ -2,6 +2,6 @@ apiVersion: v2
 name: cryptbridge-csi
 description: LUKS2 encryption over compatible block CSI storage
 type: application
-version: 0.1.0
-appVersion: v0.1.0
+version: 0.1.2
+appVersion: dev-a9a472ed
 kubeVersion: ">=1.36.0-0"

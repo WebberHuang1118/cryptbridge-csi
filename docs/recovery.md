@@ -36,6 +36,10 @@ unreachable may still be running its workload and writing storage.
 
 This procedure requires backend-specific operational knowledge. Destructive node-loss and infrastructure fencing require a dedicated test environment.
 Orderly cross-node reattachment is covered by the integration suite.
+Node-local LVM volumes remain restricted to their backing node after fencing.
+Recover that node or follow the backend's data-recovery procedure; fencing alone
+does not make a local volume accessible on another node. The cross-node checks
+exercise the Longhorn backend.
 
 ## Retain and Delete
 

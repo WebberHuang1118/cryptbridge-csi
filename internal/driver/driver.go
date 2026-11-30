@@ -124,8 +124,16 @@ func logRPC(ctx context.Context, req any, info *grpc.UnaryServerInfo, next grpc.
 	start := time.Now()
 	resp, err := next(ctx, req)
 	err = rpcError(err)
+	level := slog.LevelInfo
+	if info.FullMethod == csi.Identity_Probe_FullMethodName {
+		level = slog.LevelDebug
+	}
+	if err != nil {
+		level = slog.LevelWarn
+	}
 	// Requests and cryptsetup errors can contain credentials. Log only metadata.
-	slog.Info("CSI call", "method", info.FullMethod, "code", status.Code(err), "duration", time.Since(start))
+	slog.Log(ctx, level, "CSI call",
+		"method", info.FullMethod, "code", status.Code(err), "duration", time.Since(start))
 	return resp, err
 }
 
@@ -166,6 +174,8 @@ func (d *Driver) GetPluginCapabilities(
 	return &csi.GetPluginCapabilitiesResponse{Capabilities: []*csi.PluginCapability{
 		{Type: &csi.PluginCapability_Service_{Service: &csi.PluginCapability_Service{
 			Type: csi.PluginCapability_Service_CONTROLLER_SERVICE}}},
+		{Type: &csi.PluginCapability_Service_{Service: &csi.PluginCapability_Service{
+			Type: csi.PluginCapability_Service_VOLUME_ACCESSIBILITY_CONSTRAINTS}}},
 		{Type: &csi.PluginCapability_VolumeExpansion_{VolumeExpansion: &csi.PluginCapability_VolumeExpansion{
 			Type: csi.PluginCapability_VolumeExpansion_ONLINE}}},
 	}}, nil

@@ -90,6 +90,53 @@ func TestRPCLogsHideKeys(t *testing.T) {
 	}
 }
 
+func TestRPCLogLevels(t *testing.T) {
+	cases := []struct {
+		name, method string
+		level        slog.Level
+		err          error
+		want         string
+	}{
+		{name: "quiet probe", method: csi.Identity_Probe_FullMethodName},
+		{name: "debug probe", method: csi.Identity_Probe_FullMethodName,
+			level: slog.LevelDebug, want: "DEBUG"},
+		{name: "failed probe", method: csi.Identity_Probe_FullMethodName,
+			err: status.Error(codes.Unavailable, "not ready"), want: "WARN"},
+		{name: "storage call", method: csi.Node_NodeStageVolume_FullMethodName, want: "INFO"},
+		{name: "failed storage call", method: csi.Node_NodeStageVolume_FullMethodName,
+			err: status.Error(codes.PermissionDenied, "wrong key"), want: "WARN"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			old := slog.Default()
+			opts := &slog.HandlerOptions{Level: tc.level}
+			slog.SetDefault(slog.New(slog.NewTextHandler(&buf, opts)))
+			defer slog.SetDefault(old)
+			resp, err := logRPC(context.Background(), nil,
+				&grpc.UnaryServerInfo{FullMethod: tc.method}, func(context.Context, any) (any, error) {
+					return "reply", tc.err
+				})
+			if resp != "reply" || status.Code(err) != status.Code(tc.err) {
+				t.Fatalf("RPC result changed: %v, %v", resp, err)
+			}
+			got := buf.String()
+			if tc.want == "" {
+				if got != "" {
+					t.Fatalf("successful probe logged at INFO: %s", got)
+				}
+				return
+			}
+			for _, field := range []string{"level=" + tc.want, "method=" + tc.method,
+				"code=" + status.Code(tc.err).String()} {
+				if !strings.Contains(got, field) {
+					t.Fatalf("RPC log missing %q: %s", field, got)
+				}
+			}
+		})
+	}
+}
+
 func TestCreateResumesAfterConflict(t *testing.T) {
 	d, kube := fixture(t)
 	ctx := context.Background()

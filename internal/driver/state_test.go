@@ -8,7 +8,6 @@ import (
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	core "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -26,14 +25,7 @@ func TestAttachRace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	kube.PrependReactor("create", "pods", func(action ktest.Action) (bool, runtime.Object, error) {
-		pod := action.(ktest.CreateAction).GetObject().(*core.Pod)
-		pod.UID = "helper-uid"
-		pod.Spec.NodeName = pod.Spec.Affinity.NodeAffinity.
-			RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms[0].MatchFields[0].Values[0]
-		pod.Status.Conditions = []core.PodCondition{{Type: core.PodReady, Status: core.ConditionTrue}}
-		return false, nil, nil
-	})
+	readyHelpers(kube)
 	start := make(chan struct{})
 	results := make(chan error, 2)
 	for _, node := range []string{"node-a", "node-b"} {

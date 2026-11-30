@@ -15,8 +15,24 @@ flowchart LR
 The controller creates a `CryptVolume` record and a backing block PVC with a
 deterministic name. Kubernetes provisions the PVC using `baseStorageClass`.
 The record pins PVC/PV UIDs, which prevents adopting a replacement volume after
-an accidental deletion. Binding rejects topology-restricted PVs, non-CSI PVs,
-and devices that do not satisfy the backing-capacity requirement.
+an accidental deletion. Binding rejects non-CSI PVs and devices that do not
+satisfy the backing-capacity requirement.
+
+The node plugin reports `cryptbridge.csi.local/node` through `NodeGetInfo`.
+For a backing PV with required node affinity, the controller evaluates that
+selector against Kubernetes nodes and returns matching nodes in
+`CreateVolumeResponse.accessible_topology`. The external provisioner writes
+the corresponding node affinity into the outer PV. Kubernetes then schedules
+the workload on an eligible node without changing the workload's Pod spec.
+An unrestricted backing PV remains unrestricted, including for future nodes.
+
+Attachment also checks the selected node against the current backing PV affinity
+before reserving ownership or creating a helper. Node selectors retain Kubernetes
+AND/OR, label-expression, and field-selector semantics. An affinity with no
+matching nodes fails provisioning rather than silently becoming unrestricted.
+Restricted outer PVs enumerate eligible nodes at provisioning time; adding a
+new matching node later does not automatically update an existing outer PV.
+This follows the Kubernetes [CSI topology flow](https://kubernetes-csi.github.io/docs/topology.html).
 
 `ControllerPublishVolume` reserves a single node and attachment generation in
 the record. The helper is scheduled onto that node and consumes the backing PVC
@@ -63,7 +79,9 @@ complete requested deletion. They never infer permission to detach from a timeou
 
 - Fresh, empty raw block volumes; no prepopulated images or restored data.
 - A registered CSI driver and an expandable Immediate-binding StorageClass.
-- No PV node affinity or zonal/local accessibility restrictions.
+- Backing PV node affinity may restrict accessibility to a subset of nodes.
+- Backing `WaitForFirstConsumer` classes are unsupported because the backing
+  PVC must bind before the attachment helper can be created.
 - Exclusive single-node use, with attachment and expansion working for a raw
   block PVC held by a long-lived helper pod.
 - Backend reclaim policy controls what happens after deletion of the backing PVC.

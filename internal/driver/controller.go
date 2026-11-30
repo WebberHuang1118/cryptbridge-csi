@@ -27,8 +27,8 @@ func (d *Driver) CreateVolume(
 	if req.VolumeContentSource != nil {
 		return nil, status.Error(codes.InvalidArgument, "snapshots and clones are unsupported")
 	}
-	if req.AccessibilityRequirements != nil {
-		return nil, status.Error(codes.InvalidArgument, "topology is unsupported")
+	if err := checkTopology(req.AccessibilityRequirements); err != nil {
+		return nil, err
 	}
 	mode, fs, err := checkCaps(req.VolumeCapabilities)
 	if err != nil {
@@ -96,8 +96,12 @@ func (d *Driver) CreateVolume(
 	if err != nil {
 		return nil, err
 	}
+	topology, err := d.volumeTopology(ctx, vol, req.AccessibilityRequirements)
+	if err != nil {
+		return nil, err
+	}
 	return &csi.CreateVolumeResponse{Volume: &csi.Volume{
-		VolumeId: vol.Name, CapacityBytes: vol.Spec.Bytes,
+		VolumeId: vol.Name, CapacityBytes: vol.Spec.Bytes, AccessibleTopology: topology,
 	}}, nil
 }
 
@@ -109,11 +113,10 @@ func (d *Driver) baseClass(ctx context.Context, name string) (*storage.StorageCl
 	if sc.Provisioner == d.cfg.Name {
 		return nil, status.Error(codes.InvalidArgument, "recursive baseStorageClass is forbidden")
 	}
-	if sc.VolumeBindingMode != nil && *sc.VolumeBindingMode != storage.VolumeBindingImmediate ||
-		len(sc.AllowedTopologies) > 0 {
+	if sc.VolumeBindingMode != nil && *sc.VolumeBindingMode != storage.VolumeBindingImmediate {
 		return nil, status.Error(
 			codes.InvalidArgument,
-			"base class must use Immediate binding without topology restrictions",
+			"base class must use Immediate binding",
 		)
 	}
 	if sc.AllowVolumeExpansion == nil || !*sc.AllowVolumeExpansion {
@@ -211,13 +214,8 @@ func (d *Driver) bindPVC(ctx context.Context, id string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if pv.Spec.CSI == nil || pv.Spec.CSI.Driver != sc.Provisioner || pv.Spec.CSI.VolumeHandle == "" ||
-		pv.Spec.NodeAffinity != nil || pv.Spec.VolumeMode == nil || *pv.Spec.VolumeMode != core.PersistentVolumeBlock ||
-		pv.Spec.ClaimRef == nil || pv.Spec.ClaimRef.UID != pvc.UID {
-		return false, status.Error(
-			codes.FailedPrecondition,
-			"base PV must be an unrestricted CSI block volume bound to the backing PVC",
-		)
+	if err := checkPV(vol, pv, sc.Provisioner); err != nil {
+		return false, err
 	}
 	capacity := pv.Spec.Capacity[core.ResourceStorage]
 	if capacity.Value() < vol.Spec.Bytes+HeaderBytes {
@@ -235,6 +233,35 @@ func (d *Driver) bindPVC(ctx context.Context, id string) (bool, error) {
 		return nil
 	})
 	return err == nil, err
+}
+
+func checkPV(vol *Volume, pv *core.PersistentVolume, provisioner string) error {
+	if pv.Spec.CSI == nil || provisioner != "" && pv.Spec.CSI.Driver != provisioner ||
+		pv.Spec.CSI.VolumeHandle == "" ||
+		pv.Spec.VolumeMode == nil || *pv.Spec.VolumeMode != core.PersistentVolumeBlock ||
+		pv.Spec.ClaimRef == nil || string(pv.Spec.ClaimRef.UID) != vol.Status.PVCUID {
+		return status.Error(codes.FailedPrecondition, "base PV must be a CSI block volume bound to the backing PVC")
+	}
+	if vol.Status.PVUID != "" && (string(pv.UID) != vol.Status.PVUID || pv.Name != vol.Status.PV) {
+		return status.Error(codes.FailedPrecondition, "backing PV identity changed")
+	}
+	return nil
+}
+
+func (d *Driver) backingPV(ctx context.Context, vol *Volume) (*core.PersistentVolume, error) {
+	if vol.Status.PV == "" || vol.Status.PVUID == "" {
+		return nil, status.Error(codes.FailedPrecondition, "backing volume is not provisioned")
+	}
+	pv, err := d.kube.CoreV1().PersistentVolumes().Get(ctx, vol.Status.PV, metav1.GetOptions{})
+	if err != nil {
+		return nil, err
+	}
+	// The pinned PV source was checked at binding and is immutable. A later
+	// StorageClass deletion must not prevent attaching an existing volume.
+	if err := checkPV(vol, pv, ""); err != nil {
+		return nil, err
+	}
+	return pv, nil
 }
 
 func (d *Driver) DeleteVolume(

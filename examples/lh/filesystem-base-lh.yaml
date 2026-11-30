@@ -1,11 +1,11 @@
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
-  name: encrypted-fs
+  name: encrypted-fs-base-lh
 spec:
   accessModes: [ReadWriteOnce]
   volumeMode: Filesystem
-  storageClassName: cryptbridge
+  storageClassName: cb-base-lh
   resources:
     requests:
       storage: 1Gi
@@ -13,7 +13,7 @@ spec:
 apiVersion: v1
 kind: Pod
 metadata:
-  name: encrypted-fs
+  name: encrypted-fs-base-lh
 spec:
   securityContext:
     runAsUser: 1000
@@ -22,11 +22,11 @@ spec:
   containers:
     - name: app
       image: busybox:1.37.0
-      command: [sh, -c, 'echo encrypted > /data/proof; sleep 86400']
+      command: [sh, -ec, 'echo encrypted > /data/proof; sleep 86400']
       volumeMounts:
         - name: data
           mountPath: /data
   volumes:
     - name: data
       persistentVolumeClaim:
-        claimName: encrypted-fs
+        claimName: encrypted-fs-base-lh

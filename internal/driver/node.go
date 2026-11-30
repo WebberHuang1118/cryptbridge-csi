@@ -519,7 +519,7 @@ func (d *Driver) NodeExpandVolume(
 }
 
 func (d *Driver) NodeGetInfo(context.Context, *csi.NodeGetInfoRequest) (*csi.NodeGetInfoResponse, error) {
-	return &csi.NodeGetInfoResponse{NodeId: d.cfg.Node}, nil
+	return &csi.NodeGetInfoResponse{NodeId: d.cfg.Node, AccessibleTopology: nodeTopology(d.cfg.Node)}, nil
 }
 
 func (d *Driver) NodeGetCapabilities(

@@ -75,6 +75,17 @@ func fixture(t *testing.T) (*Driver, *fake.Clientset) {
 	return New(cfg, kube, NewStore(dyn, "system")), kube
 }
 
+func readyHelpers(kube *fake.Clientset) {
+	kube.PrependReactor("create", "pods", func(action ktest.Action) (bool, runtime.Object, error) {
+		pod := action.(ktest.CreateAction).GetObject().(*core.Pod)
+		pod.UID = "helper-uid"
+		pod.Spec.NodeName = pod.Spec.Affinity.NodeAffinity.
+			RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms[0].MatchFields[0].Values[0]
+		pod.Status.Conditions = []core.PodCondition{{Type: core.PodReady, Status: core.ConditionTrue}}
+		return false, nil, nil
+	})
+}
+
 func capability(fs string) *csi.VolumeCapability {
 	cap := &csi.VolumeCapability{AccessMode: &csi.VolumeCapability_AccessMode{
 		Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER,

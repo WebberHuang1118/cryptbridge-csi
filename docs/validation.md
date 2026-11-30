@@ -1,5 +1,9 @@
 # Validation
 
+This report records the original v0.1.0 baseline. See
+[topology and LVM validation](topology-validation.md) for the topology-enabled
+driver and local-storage checks.
+
 Completed on 2026-11-30 using `/home/webber/.kube/ipxe.yaml`.
 
 | Item | Tested value |

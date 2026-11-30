@@ -98,7 +98,7 @@ class Lab:
         pv = self.get("pv", pvc["spec"]["volumeName"])
         return pv["metadata"]["name"], pv["spec"]["csi"]["volumeHandle"]
 
-    def pod(self, claim, name=None, node=None):
+    def pod(self, claim, name=None, node=None, schedule=False):
         name = name or claim
         container = {"name": "app", "image": self.image,
                      "command": ["sh", "-c", "trap 'exit 0' TERM; while :; do sleep 5 & wait $!; done"],
@@ -113,10 +113,15 @@ class Lab:
             container["volumeMounts"] = [{"name": "data", "mountPath": "/data"}]
         if name != claim:
             container["command"] = ["sh", "-c", "sleep 3600"]
+        spec = {"securityContext": {"fsGroup": 1000}, "terminationGracePeriodSeconds": 10,
+                "containers": [container],
+                "volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": claim}}]}
+        if not schedule:
+            spec["nodeName"] = node or self.node
+        if schedule and node:
+            spec["nodeSelector"] = {"cryptbridge.csi.local/node": node}
         self.apply({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": name, "namespace": self.ns},
-                    "spec": {"nodeName": node or self.node, "securityContext": {"fsGroup": 1000},
-                             "terminationGracePeriodSeconds": 10, "containers": [container],
-                             "volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": claim}}]}})
+                    "spec": spec})
 
     def ready(self, name):
         pod = self.get("pod", name, self.ns)
@@ -194,6 +199,13 @@ class Lab:
         self.wait("correct key remount", lambda: self.ready("ext4"), 600)
         self.check_data("ext4")
 
+    def expand(self, name):
+        self.call("-n", self.ns, "patch", "pvc", name, "--type=merge", "-p", json.dumps({"spec": {"resources": {"requests": {"storage": "512Mi"}}}}))
+        def expanded():
+            pvc = self.get("pvc", name, self.ns)
+            return pvc.get("status", {}).get("capacity", {}).get("storage") == "512Mi" and not pvc.get("status", {}).get("conditions")
+        self.wait(name + " expanded", expanded)
+
     def exercise(self, name):
         pv, ident = self.claim(name)
         self.pod(name)
@@ -205,11 +217,7 @@ class Lab:
         self.check_data(name)
         self.check_crypto(ident)
         before = self.exec(name, "cat /data/live") if name != "block" else None
-        self.call("-n", self.ns, "patch", "pvc", name, "--type=merge", "-p", json.dumps({"spec": {"resources": {"requests": {"storage": "512Mi"}}}}))
-        def expanded():
-            pvc = self.get("pvc", name, self.ns)
-            return pvc.get("status", {}).get("capacity", {}).get("storage") == "512Mi" and not pvc.get("status", {}).get("conditions")
-        self.wait(name + " expanded", expanded)
+        self.expand(name)
         self.check_data(name)
         if before is not None:
             self.wait(name + " writes continue after expansion",

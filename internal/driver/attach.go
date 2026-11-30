@@ -38,10 +38,14 @@ func (d *Driver) ControllerPublishVolume(
 		return nil, err
 	}
 	defer unlock()
-	if _, err := d.kube.CoreV1().Nodes().Get(ctx, req.NodeId, metav1.GetOptions{}); err != nil {
+	vol, err := d.store.Get(ctx, req.VolumeId)
+	if err != nil {
 		return nil, err
 	}
-	vol, err := d.store.Change(ctx, req.VolumeId, func(v *Volume) error {
+	if err := d.checkAccess(ctx, vol, req.NodeId); err != nil {
+		return nil, err
+	}
+	vol, err = d.store.Change(ctx, req.VolumeId, func(v *Volume) error {
 		if err := matchCap(v, req.VolumeCapability); err != nil {
 			return err
 		}
