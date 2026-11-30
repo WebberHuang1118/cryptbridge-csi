@@ -5,6 +5,8 @@ Workloads request an ordinary PVC and receive an ext4/XFS filesystem or a decryp
 raw block device. The backing CSI driver stores ciphertext and handles its own
 provisioning, replication, and transport.
 
+Release image: `docker.io/webberhuang/cryptbridge-csi:v0.1.0`.
+
 The initial implementation targets Linux amd64 and Kubernetes 1.36 or newer.
 Longhorn's v1 engine is the integration backend. Other drivers must provide fresh,
 empty raw block volumes, immediate binding, expansion, and access from every node
@@ -38,7 +40,8 @@ Use [the raw block example](examples/block.yaml) for `volumeMode: Block`.
 The driver supports single-node writer modes, including ReadWriteOncePod. It does
 not provide a shared filesystem or enable VM live migration.
 
-To install a particular tested image, set `image.digest=sha256:...`. Registry,
+The chart pins the release image by digest. Set `image.digest=sha256:...` to
+select another digest, or clear `image.digest` when overriding `image.tag`. Registry,
 tag, pull Secret, kubelet root, state directory, resource limits, and scheduling
 settings are configurable in [values.yaml](charts/cryptbridge-csi/values.yaml).
 One installation per cluster is supported; run the controller with one replica.
@@ -99,7 +102,7 @@ make integration KUBECONFIG=/path/to/lab.yaml
 
 The integration command uses the explicitly supplied cluster and the `longhorn` base
 class by default. It creates a labelled test namespace and StorageClasses, runs
-filesystem/block and recovery scenarios, and removes its test resources on
+filesystem/block, cross-node reattachment, and recovery scenarios, and removes its test resources on
 success. Failed resources remain available for diagnosis. Clean a failed run
 using the printed run ID:
 

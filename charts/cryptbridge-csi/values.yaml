@@ -2,7 +2,7 @@ driverName: cryptbridge.csi.local
 image:
   repository: docker.io/webberhuang/cryptbridge-csi
   tag: v0.1.0
-  digest: ""
+  digest: sha256:f4d39eed6ec3bd6ff0b119b6fa0cc50c4cff8814cc061195f1425aa55595ec2e
   pullPolicy: IfNotPresent
 imagePullSecret: ""
 kubeletDir: /var/lib/kubelet
