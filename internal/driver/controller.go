@@ -10,10 +10,8 @@ import (
 	"github.com/google/uuid"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	core "k8s.io/api/core/v1"
 	storage "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -21,78 +19,23 @@ func (d *Driver) CreateVolume(
 	ctx context.Context,
 	req *csi.CreateVolumeRequest,
 ) (*csi.CreateVolumeResponse, error) {
-	if req.Name == "" {
-		return nil, status.Error(codes.InvalidArgument, "name is required")
-	}
-	if req.VolumeContentSource != nil {
-		return nil, status.Error(codes.InvalidArgument, "snapshots and clones are unsupported")
-	}
-	if err := checkTopology(req.AccessibilityRequirements); err != nil {
-		return nil, err
-	}
-	mode, fs, err := checkCaps(req.VolumeCapabilities)
+	spec, err := createSpec(req)
 	if err != nil {
 		return nil, err
 	}
-	size, err := volumeSize(req.CapacityRange, fs)
-	if err != nil {
-		return nil, err
-	}
-	base := req.Parameters["baseStorageClass"]
-	if base == "" {
-		return nil, status.Error(codes.InvalidArgument, "baseStorageClass is required")
-	}
-	id := volumeID(req.Name)
-	unlock, err := d.lock(ctx, id)
+	unlock, err := d.lock(ctx, volumeID(spec.Name))
 	if err != nil {
 		return nil, err
 	}
 	defer unlock()
-	vol, err := d.store.Get(ctx, id)
-	if err != nil && !apierrors.IsNotFound(err) {
-		return nil, err
-	}
-	if apierrors.IsNotFound(err) {
-		if _, err := d.baseClass(ctx, base); err != nil {
-			return nil, err
-		}
-		vol, err = d.store.Create(ctx, &Volume{
-			ObjectMeta: metav1.ObjectMeta{Name: id, Namespace: d.cfg.Namespace},
-			Spec: VolumeSpec{
-				Name:      req.Name,
-				BaseClass: base,
-				Mode:      mode,
-				FS:        fs,
-				Bytes:     size,
-				UUID:      uuid.NewString(),
-			},
-		})
-		if apierrors.IsAlreadyExists(err) {
-			vol, err = d.store.Get(ctx, id)
-		}
-		if err != nil {
-			return nil, err
-		}
-	}
-	if vol.Status.Deleting || !vol.DeletionTimestamp.IsZero() {
-		return nil, status.Error(codes.Aborted, "volume is deleting")
-	}
-	if vol.Spec.Name != req.Name || vol.Spec.BaseClass != base || vol.Spec.Mode != mode ||
-		vol.Spec.FS != fs ||
-		vol.Spec.Bytes < req.CapacityRange.GetRequiredBytes() ||
-		req.CapacityRange.GetLimitBytes() > 0 && vol.Spec.Bytes > req.CapacityRange.GetLimitBytes() {
-		return nil, status.Error(codes.AlreadyExists, "name exists with incompatible parameters or capacity")
-	}
-	if err := d.ensurePVC(ctx, vol); err != nil {
-		return nil, err
-	}
-	err = wait(ctx, func() (bool, error) {
-		return d.bindPVC(ctx, vol.Name)
-	})
+	vol, err := d.ensureVolume(ctx, spec)
 	if err != nil {
 		return nil, err
 	}
-	vol, err = d.store.Get(ctx, id)
+	if err := matchVolume(vol, spec, req.CapacityRange); err != nil {
+		return nil, err
+	}
+	vol, err = d.provisionPVC(ctx, vol)
 	if err != nil {
 		return nil, err
 	}
@@ -103,6 +46,26 @@ func (d *Driver) CreateVolume(
 	return &csi.CreateVolumeResponse{Volume: &csi.Volume{
 		VolumeId: vol.Name, CapacityBytes: vol.Spec.Bytes, AccessibleTopology: topology,
 	}}, nil
+}
+
+func (d *Driver) ensureVolume(ctx context.Context, spec VolumeSpec) (*Volume, error) {
+	id := volumeID(spec.Name)
+	vol, err := d.store.Get(ctx, id)
+	if !apierrors.IsNotFound(err) {
+		return vol, err
+	}
+	if _, err := d.baseClass(ctx, spec.BaseClass); err != nil {
+		return nil, err
+	}
+	spec.UUID = uuid.NewString()
+	vol, err = d.store.Create(ctx, &Volume{
+		ObjectMeta: metav1.ObjectMeta{Name: id, Namespace: d.cfg.Namespace},
+		Spec:       spec,
+	})
+	if apierrors.IsAlreadyExists(err) {
+		return d.store.Get(ctx, id)
+	}
+	return vol, err
 }
 
 func (d *Driver) baseClass(ctx context.Context, name string) (*storage.StorageClass, error) {
@@ -134,136 +97,6 @@ func owner(vol *Volume) []metav1.OwnerReference {
 	}
 }
 
-func (d *Driver) ensurePVC(ctx context.Context, vol *Volume) error {
-	api := d.kube.CoreV1().PersistentVolumeClaims(d.cfg.Namespace)
-	pvc, err := api.Get(ctx, vol.Name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		// Once a PVC has an identity it may never be silently replaced with an empty volume.
-		if vol.Status.PVCUID != "" {
-			return status.Error(codes.FailedPrecondition, "backing PVC disappeared")
-		}
-		mode := core.PersistentVolumeBlock
-		pvc, err = api.Create(ctx, &core.PersistentVolumeClaim{
-			ObjectMeta: metav1.ObjectMeta{Name: vol.Name, Namespace: d.cfg.Namespace,
-				Labels: map[string]string{Group + "/volume": vol.Name}, OwnerReferences: owner(vol)},
-			Spec: core.PersistentVolumeClaimSpec{StorageClassName: &vol.Spec.BaseClass, VolumeMode: &mode,
-				AccessModes: []core.PersistentVolumeAccessMode{core.ReadWriteOnce},
-				Resources: core.VolumeResourceRequirements{Requests: core.ResourceList{
-					core.ResourceStorage: *resource.NewQuantity(vol.Spec.Bytes+HeaderBytes, resource.BinarySI),
-				}},
-			},
-		}, metav1.CreateOptions{})
-		if apierrors.IsAlreadyExists(err) {
-			pvc, err = api.Get(ctx, vol.Name, metav1.GetOptions{})
-		}
-	}
-	if err != nil {
-		return err
-	}
-	if err := checkPVC(vol, pvc); err != nil {
-		return err
-	}
-	_, err = d.store.Change(ctx, vol.Name, func(v *Volume) error {
-		if v.Status.PVCUID != "" && v.Status.PVCUID != string(pvc.UID) {
-			return status.Error(codes.FailedPrecondition, "backing PVC identity changed")
-		}
-		v.Status.PVCUID = string(pvc.UID)
-		return nil
-	})
-	return err
-}
-
-func checkPVC(vol *Volume, pvc *core.PersistentVolumeClaim) error {
-	owned := false
-	for _, ref := range pvc.OwnerReferences {
-		if ref.UID == vol.UID {
-			owned = true
-		}
-	}
-	if !owned || pvc.Spec.StorageClassName == nil || *pvc.Spec.StorageClassName != vol.Spec.BaseClass ||
-		pvc.Spec.VolumeMode == nil || *pvc.Spec.VolumeMode != core.PersistentVolumeBlock ||
-		vol.Status.PVCUID != "" && string(pvc.UID) != vol.Status.PVCUID {
-		return status.Error(codes.FailedPrecondition, "backing PVC identity or configuration differs")
-	}
-	if !pvc.DeletionTimestamp.IsZero() {
-		return status.Error(codes.FailedPrecondition, "backing PVC is deleting")
-	}
-	return nil
-}
-
-func (d *Driver) bindPVC(ctx context.Context, id string) (bool, error) {
-	vol, err := d.store.Get(ctx, id)
-	if err != nil {
-		return false, err
-	}
-	pvc, err := d.kube.CoreV1().PersistentVolumeClaims(d.cfg.Namespace).Get(ctx, id, metav1.GetOptions{})
-	if err != nil {
-		return false, err
-	}
-	if err := checkPVC(vol, pvc); err != nil {
-		return false, err
-	}
-	if pvc.Status.Phase != core.ClaimBound {
-		return false, nil
-	}
-	pv, err := d.kube.CoreV1().PersistentVolumes().Get(ctx, pvc.Spec.VolumeName, metav1.GetOptions{})
-	if err != nil {
-		return false, err
-	}
-	sc, err := d.baseClass(ctx, vol.Spec.BaseClass)
-	if err != nil {
-		return false, err
-	}
-	if err := checkPV(vol, pv, sc.Provisioner); err != nil {
-		return false, err
-	}
-	capacity := pv.Spec.Capacity[core.ResourceStorage]
-	if capacity.Value() < vol.Spec.Bytes+HeaderBytes {
-		return false, nil
-	}
-	_, err = d.store.Change(ctx, id, func(v *Volume) error {
-		if v.Status.PVUID != "" && v.Status.PVUID != string(pv.UID) {
-			return status.Error(codes.FailedPrecondition, "backing PV identity changed")
-		}
-		v.Status.PV, v.Status.PVUID = pv.Name, string(pv.UID)
-		// Capacity is confirmed by the base controller, not merely its PVC request.
-		if capacity.Value() >= v.Spec.Bytes+HeaderBytes {
-			v.Status.Bytes = v.Spec.Bytes
-		}
-		return nil
-	})
-	return err == nil, err
-}
-
-func checkPV(vol *Volume, pv *core.PersistentVolume, provisioner string) error {
-	if pv.Spec.CSI == nil || provisioner != "" && pv.Spec.CSI.Driver != provisioner ||
-		pv.Spec.CSI.VolumeHandle == "" ||
-		pv.Spec.VolumeMode == nil || *pv.Spec.VolumeMode != core.PersistentVolumeBlock ||
-		pv.Spec.ClaimRef == nil || string(pv.Spec.ClaimRef.UID) != vol.Status.PVCUID {
-		return status.Error(codes.FailedPrecondition, "base PV must be a CSI block volume bound to the backing PVC")
-	}
-	if vol.Status.PVUID != "" && (string(pv.UID) != vol.Status.PVUID || pv.Name != vol.Status.PV) {
-		return status.Error(codes.FailedPrecondition, "backing PV identity changed")
-	}
-	return nil
-}
-
-func (d *Driver) backingPV(ctx context.Context, vol *Volume) (*core.PersistentVolume, error) {
-	if vol.Status.PV == "" || vol.Status.PVUID == "" {
-		return nil, status.Error(codes.FailedPrecondition, "backing volume is not provisioned")
-	}
-	pv, err := d.kube.CoreV1().PersistentVolumes().Get(ctx, vol.Status.PV, metav1.GetOptions{})
-	if err != nil {
-		return nil, err
-	}
-	// The pinned PV source was checked at binding and is immutable. A later
-	// StorageClass deletion must not prevent attaching an existing volume.
-	if err := checkPV(vol, pv, ""); err != nil {
-		return nil, err
-	}
-	return pv, nil
-}
-
 func (d *Driver) DeleteVolume(
 	ctx context.Context,
 	req *csi.DeleteVolumeRequest,
@@ -276,13 +109,7 @@ func (d *Driver) DeleteVolume(
 		return nil, err
 	}
 	defer unlock()
-	_, err = d.store.Change(ctx, req.VolumeId, func(v *Volume) error {
-		if v.Status.Node != "" || v.Status.Stage != "" {
-			return status.Error(codes.FailedPrecondition, "volume is still attached")
-		}
-		v.Status.Deleting = true
-		return nil
-	})
+	err = d.markDeleting(ctx, req.VolumeId)
 	if apierrors.IsNotFound(err) {
 		return &csi.DeleteVolumeResponse{}, nil
 	}
@@ -296,49 +123,15 @@ func (d *Driver) DeleteVolume(
 	return &csi.DeleteVolumeResponse{}, nil
 }
 
-func (d *Driver) deleteBacking(ctx context.Context, id string) (bool, error) {
-	vol, err := d.store.Get(ctx, id)
-	if apierrors.IsNotFound(err) {
-		return true, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	if !vol.Status.Deleting || vol.Status.Node != "" {
-		return false, nil
-	}
-	api := d.kube.CoreV1().PersistentVolumeClaims(d.cfg.Namespace)
-	pvc, err := api.Get(ctx, id, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		if vol.Status.PV != "" {
-			pv, err := d.kube.CoreV1().PersistentVolumes().Get(ctx, vol.Status.PV, metav1.GetOptions{})
-			if err != nil && !apierrors.IsNotFound(err) {
-				return false, err
-			}
-			if err == nil && string(pv.UID) == vol.Status.PVUID &&
-				pv.Spec.PersistentVolumeReclaimPolicy == core.PersistentVolumeReclaimDelete {
-				return false, nil
-			}
+func (d *Driver) markDeleting(ctx context.Context, id string) error {
+	_, err := d.store.Change(ctx, id, func(v *Volume) error {
+		if v.Status.Node != "" || v.Status.Stage != "" {
+			return status.Error(codes.FailedPrecondition, "volume is still attached")
 		}
-		err = d.store.Delete(ctx, id)
-		return err == nil || apierrors.IsNotFound(err), err
-	}
-	if err != nil {
-		return false, err
-	}
-	if vol.Status.PVCUID != "" && string(pvc.UID) != vol.Status.PVCUID {
-		return false, status.Error(codes.FailedPrecondition, "refusing to delete a replacement PVC")
-	}
-	if vol.Status.PVCUID == "" {
-		if err := checkPVC(vol, pvc); err != nil {
-			return false, err
-		}
-	}
-	if !pvc.DeletionTimestamp.IsZero() {
-		return false, nil
-	}
-	err = api.Delete(ctx, id, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &pvc.UID}})
-	return false, err
+		v.Status.Deleting = true
+		return nil
+	})
+	return err
 }
 
 func (d *Driver) ControllerExpandVolume(
@@ -356,57 +149,37 @@ func (d *Driver) ControllerExpandVolume(
 		return nil, err
 	}
 	defer unlock()
-	vol, err := d.store.Get(ctx, req.VolumeId)
+	vol, err := d.requestSize(ctx, req)
 	if err != nil {
 		return nil, err
 	}
-	if req.VolumeCapability != nil {
-		if err := matchCap(vol, req.VolumeCapability); err != nil {
-			return nil, err
-		}
-	}
-	size, err := volumeSize(req.CapacityRange, vol.Spec.FS)
-	if err != nil {
+	if err := d.growPVC(ctx, vol); err != nil {
 		return nil, err
 	}
-	if vol.Status.Deleting {
-		return nil, status.Error(codes.FailedPrecondition, "volume is deleting")
-	}
-	if req.CapacityRange.GetLimitBytes() > 0 && vol.Spec.Bytes > req.CapacityRange.GetLimitBytes() {
-		return nil, status.Error(codes.OutOfRange, "volume cannot shrink")
-	}
-	vol, err = d.store.Change(ctx, vol.Name, func(v *Volume) error {
-		if size > v.Spec.Bytes {
-			v.Spec.Bytes = size
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	api := d.kube.CoreV1().PersistentVolumeClaims(d.cfg.Namespace)
-	pvc, err := api.Get(ctx, vol.Name, metav1.GetOptions{})
-	if err != nil {
-		return nil, err
-	}
-	if err := checkPVC(vol, pvc); err != nil {
-		return nil, err
-	}
-	want := vol.Spec.Bytes + HeaderBytes
-	have := pvc.Spec.Resources.Requests[core.ResourceStorage]
-	if have.Value() < want {
-		pvc.Spec.Resources.Requests[core.ResourceStorage] = *resource.NewQuantity(want, resource.BinarySI)
-		if _, err := api.Update(ctx, pvc, metav1.UpdateOptions{}); err != nil {
-			return nil, err
-		}
-	}
-	if err := wait(ctx, func() (bool, error) { return d.bindPVC(ctx, vol.Name) }); err != nil {
+	if err := d.waitPVC(ctx, vol.Name); err != nil {
 		return nil, err
 	}
 	return &csi.ControllerExpandVolumeResponse{
 		CapacityBytes:         vol.Spec.Bytes,
 		NodeExpansionRequired: true,
 	}, nil
+}
+
+func (d *Driver) requestSize(ctx context.Context, req *csi.ControllerExpandVolumeRequest) (*Volume, error) {
+	vol, err := d.store.Get(ctx, req.VolumeId)
+	if err != nil {
+		return nil, err
+	}
+	size, err := checkExpand(vol, req)
+	if err != nil {
+		return nil, err
+	}
+	return d.store.Change(ctx, vol.Name, func(v *Volume) error {
+		if size > v.Spec.Bytes {
+			v.Spec.Bytes = size
+		}
+		return nil
+	})
 }
 
 func (d *Driver) ValidateVolumeCapabilities(
@@ -430,7 +203,9 @@ func (d *Driver) ValidateVolumeCapabilities(
 	}
 	return &csi.ValidateVolumeCapabilitiesResponse{
 		Confirmed: &csi.ValidateVolumeCapabilitiesResponse_Confirmed{
-			VolumeCapabilities: req.VolumeCapabilities, VolumeContext: req.VolumeContext, Parameters: req.Parameters,
+			VolumeCapabilities: req.VolumeCapabilities,
+			VolumeContext:      req.VolumeContext,
+			Parameters:         req.Parameters,
 		},
 	}, nil
 }
@@ -461,27 +236,37 @@ func (d *Driver) reconcile(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
-			vols, err := d.store.List(ctx)
-			if err != nil {
-				slog.Warn("volume reconciliation unavailable")
-				continue
-			}
-			for _, vol := range vols {
-				unlock, ok := d.tryLock(vol.Name)
-				if !ok {
-					continue
-				}
-				// Reconciliation is bounded so one unavailable backend cannot block all volumes.
-				job, cancel := context.WithTimeout(ctx, 4*time.Second)
-				if vol.Status.Deleting {
-					_, _ = d.deleteBacking(job, vol.Name)
-				}
-				if vol.Status.Node != "" && !vol.Status.Detaching && !vol.Status.Deleting {
-					_, _ = d.ensureHelper(job, vol)
-				}
-				cancel()
-				unlock()
-			}
+			d.syncVolumes(ctx)
 		}
 	}
+}
+
+func (d *Driver) syncVolumes(ctx context.Context) {
+	vols, err := d.store.List(ctx)
+	if err != nil {
+		slog.Warn("volume reconciliation unavailable")
+		return
+	}
+	for _, vol := range vols {
+		d.syncVolume(ctx, vol)
+	}
+}
+
+func (d *Driver) syncVolume(ctx context.Context, vol *Volume) {
+	unlock, ok := d.tryLock(vol.Name)
+	if !ok {
+		return
+	}
+	defer unlock()
+	// Bound each attempt so one unavailable backend cannot block all volumes.
+	job, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	if vol.Status.Deleting {
+		_, _ = d.deleteBacking(job, vol.Name)
+		return
+	}
+	if vol.Status.Node == "" || vol.Status.Detaching {
+		return
+	}
+	_, _ = d.ensureHelper(job, vol)
 }

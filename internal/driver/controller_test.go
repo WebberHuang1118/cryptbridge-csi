@@ -141,6 +141,30 @@ func TestCreateRetryAndIdentity(t *testing.T) {
 	}
 }
 
+func TestMissingBackingPVC(t *testing.T) {
+	d, kube := fixture(t)
+	ctx := context.Background()
+	req := createReq("missing-backing", "ext4")
+	resp, err := d.CreateVolume(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := kube.CoreV1().PersistentVolumeClaims(d.cfg.Namespace)
+	if err := api.Delete(ctx, resp.Volume.VolumeId, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.CreateVolume(ctx, req); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("replaced a missing backing PVC: %v", err)
+	}
+	claims, err := api.List(ctx, metav1.ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(claims.Items) != 0 {
+		t.Fatal("retry created empty backing storage")
+	}
+}
+
 func TestUnsupportedBaseAndCapabilities(t *testing.T) {
 	d, kube := fixture(t)
 	ctx := context.Background()

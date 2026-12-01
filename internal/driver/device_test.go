@@ -7,7 +7,22 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"k8s.io/mount-utils"
 )
+
+func TestBindOwnership(t *testing.T) {
+	mounter := mount.NewFakeMounter(nil)
+	err := bind(mounter, t.TempDir(), "/proc", false, false)
+	if status.Code(err) != codes.AlreadyExists {
+		t.Fatalf("accepted an existing mount from another source: %v", err)
+	}
+	if len(mounter.GetLog()) != 0 {
+		t.Fatal("modified a mount owned by another source")
+	}
+}
 
 // This opt-in test creates only its own sparse file and loop device.
 func TestDeviceLUKS(t *testing.T) {

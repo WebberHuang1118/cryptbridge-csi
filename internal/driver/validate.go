@@ -24,6 +24,64 @@ func checkID(id string) error {
 	return nil
 }
 
+func createSpec(req *csi.CreateVolumeRequest) (VolumeSpec, error) {
+	if req.Name == "" {
+		return VolumeSpec{}, status.Error(codes.InvalidArgument, "name is required")
+	}
+	if req.VolumeContentSource != nil {
+		return VolumeSpec{}, status.Error(codes.InvalidArgument, "snapshots and clones are unsupported")
+	}
+	if err := checkTopology(req.AccessibilityRequirements); err != nil {
+		return VolumeSpec{}, err
+	}
+	mode, fs, err := checkCaps(req.VolumeCapabilities)
+	if err != nil {
+		return VolumeSpec{}, err
+	}
+	size, err := volumeSize(req.CapacityRange, fs)
+	if err != nil {
+		return VolumeSpec{}, err
+	}
+	base := req.Parameters["baseStorageClass"]
+	if base == "" {
+		return VolumeSpec{}, status.Error(codes.InvalidArgument, "baseStorageClass is required")
+	}
+	return VolumeSpec{Name: req.Name, BaseClass: base, Mode: mode, FS: fs, Bytes: size}, nil
+}
+
+func matchVolume(vol *Volume, spec VolumeSpec, cap *csi.CapacityRange) error {
+	if vol.Status.Deleting || !vol.DeletionTimestamp.IsZero() {
+		return status.Error(codes.Aborted, "volume is deleting")
+	}
+	have := vol.Spec
+	if have.Name != spec.Name || have.BaseClass != spec.BaseClass ||
+		have.Mode != spec.Mode || have.FS != spec.FS ||
+		have.Bytes < cap.GetRequiredBytes() ||
+		cap.GetLimitBytes() > 0 && have.Bytes > cap.GetLimitBytes() {
+		return status.Error(codes.AlreadyExists, "name exists with incompatible parameters or capacity")
+	}
+	return nil
+}
+
+func checkExpand(vol *Volume, req *csi.ControllerExpandVolumeRequest) (int64, error) {
+	if req.VolumeCapability != nil {
+		if err := matchCap(vol, req.VolumeCapability); err != nil {
+			return 0, err
+		}
+	}
+	size, err := volumeSize(req.CapacityRange, vol.Spec.FS)
+	if err != nil {
+		return 0, err
+	}
+	if vol.Status.Deleting {
+		return 0, status.Error(codes.FailedPrecondition, "volume is deleting")
+	}
+	if req.CapacityRange.GetLimitBytes() > 0 && vol.Spec.Bytes > req.CapacityRange.GetLimitBytes() {
+		return 0, status.Error(codes.OutOfRange, "volume cannot shrink")
+	}
+	return size, nil
+}
+
 func checkCap(cap *csi.VolumeCapability) (string, string, error) {
 	if cap == nil || cap.AccessMode == nil {
 		return "", "", status.Error(codes.InvalidArgument, "volume capability and access mode are required")

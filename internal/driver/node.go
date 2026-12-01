@@ -6,17 +6,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
-	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"golang.org/x/sys/unix"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/mount-utils"
 )
 
 func (d *Driver) nodeLock(ctx context.Context, id string) (func(), error) {
@@ -82,158 +78,14 @@ func (d *Driver) NodeStageVolume(
 		return nil, err
 	}
 	defer unlock()
-	vol, err := d.nodeVolume(ctx, req.VolumeId)
+	vol, err := d.loadStage(ctx, req)
 	if err != nil {
 		return nil, err
 	}
-	if err := matchCap(vol, req.VolumeCapability); err != nil {
-		return nil, err
-	}
-	if req.PublishContext["epoch"] != strconv.FormatInt(vol.Status.Epoch, 10) {
-		return nil, status.Error(codes.FailedPrecondition, "attachment generation differs")
-	}
-	key, err := secret(req.Secrets)
-	if err != nil {
-		return nil, err
-	}
-	device, err := d.backingDevice(ctx, vol)
-	if err != nil {
-		return nil, err
-	}
-	size, err := deviceSize(ctx, device)
-	if err != nil {
-		return nil, err
-	}
-	if size < vol.Status.Bytes+HeaderBytes || vol.Status.Bytes == 0 {
-		return nil, status.Error(codes.Unavailable, "backing capacity is not ready")
-	}
-	vol, err = d.store.Change(ctx, vol.Name, func(v *Volume) error {
-		if v.Status.Node != d.cfg.Node || v.Status.Epoch != vol.Status.Epoch || v.Status.Detaching ||
-			v.Status.Deleting {
-			return status.Error(codes.Aborted, "attachment changed")
-		}
-		if v.Status.Path != "" && v.Status.Path != req.StagingTargetPath {
-			return status.Error(codes.AlreadyExists, "volume is staged at a different path")
-		}
-		if v.Status.Stage == "" {
-			v.Status.Stage = "staging"
-		}
-		v.Status.Path = req.StagingTargetPath
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	if err := d.stage(ctx, vol, req, device, key); err != nil {
-		if vol.Status.Stage != "staged" {
-			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
-			_ = d.unstage(cleanup, vol.Name, req.StagingTargetPath)
-			cancel()
-		}
+	if err := d.stage(ctx, vol, req); err != nil {
 		return nil, err
 	}
 	return &csi.NodeStageVolumeResponse{}, nil
-}
-
-func (d *Driver) stage(ctx context.Context, vol *Volume, req *csi.NodeStageVolumeRequest, device, key string) error {
-	if err := d.initCrypt(ctx, vol, device, key); err != nil {
-		return err
-	}
-	_, err := os.Stat(mapper(vol.Name))
-	fresh := errors.Is(err, os.ErrNotExist)
-	if err != nil && !fresh {
-		return err
-	}
-	if err := openCrypt(ctx, vol, device, key); err != nil {
-		return err
-	}
-	// The backend may round allocations up. Only expose the granted payload size.
-	if err := resizeCrypt(ctx, vol.Name, key, vol.Status.Bytes, fresh); err != nil {
-		return err
-	}
-	if err := os.MkdirAll(req.StagingTargetPath, 0750); err != nil {
-		return err
-	}
-	if vol.Spec.Mode == "Filesystem" {
-		if err := d.stageFS(ctx, vol, req); err != nil {
-			return err
-		}
-	} else {
-		if err := bind(d.mount, mapper(vol.Name), filepath.Join(req.StagingTargetPath, "block"), true, false); err != nil {
-			return err
-		}
-	}
-	_, err = d.store.Change(ctx, vol.Name, func(v *Volume) error {
-		v.Status.Init, v.Status.Stage = "ready", "staged"
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-	return nil
-}
-
-func (d *Driver) stageFS(ctx context.Context, vol *Volume, req *csi.NodeStageVolumeRequest) error {
-	path := req.StagingTargetPath
-	ok, err := mounted(path)
-	if err != nil {
-		return err
-	}
-	if ok {
-		return checkMount(vol.Name, path, false)
-	}
-	format, err := d.mount.GetDiskFormat(mapper(vol.Name))
-	if err != nil {
-		return err
-	}
-	if format != "" && format != vol.Spec.FS {
-		return status.Error(codes.FailedPrecondition, "decrypted device has a different filesystem")
-	}
-	if format == "" {
-		if vol.Status.FSInit != "" {
-			return status.Error(
-				codes.FailedPrecondition,
-				"filesystem initialization is incomplete; refusing to reformat",
-			)
-		}
-		_, err = d.store.Change(ctx, vol.Name, func(v *Volume) error {
-			if v.Status.FSInit != "" {
-				return status.Error(codes.Aborted, "filesystem state changed")
-			}
-			v.Status.FSInit = "started"
-			return nil
-		})
-		if err != nil {
-			return err
-		}
-	}
-	options := append([]string{"noatime"}, req.VolumeCapability.GetMount().MountFlags...)
-	if err := d.mount.FormatAndMount(mapper(vol.Name), path, vol.Spec.FS, options); err != nil {
-		return err
-	}
-	if _, err := mount.NewResizeFs(d.mount.Exec).Resize(mapper(vol.Name), path); err != nil {
-		return err
-	}
-	_, err = d.store.Change(ctx, vol.Name, func(v *Volume) error { v.Status.FSInit = "ready"; return nil })
-	return err
-}
-
-func checkMount(id, path string, block bool) error {
-	if block {
-		return sameDevice(mapper(id), path)
-	}
-	major, minor, err := deviceID(mapper(id))
-	if err != nil {
-		return err
-	}
-	var st unix.Stat_t
-	if err := unix.Stat(path, &st); err != nil {
-		return err
-	}
-	if unix.Major(uint64(st.Dev)) != major || unix.Minor(uint64(st.Dev)) != minor {
-		return status.Error(codes.FailedPrecondition, "mount belongs to another device")
-	}
-	return nil
 }
 
 func (d *Driver) NodePublishVolume(
@@ -251,36 +103,11 @@ func (d *Driver) NodePublishVolume(
 		return nil, err
 	}
 	defer unlock()
-	vol, err := d.nodeVolume(ctx, req.VolumeId)
+	vol, err := d.loadPublish(ctx, req)
 	if err != nil {
 		return nil, err
 	}
-	if err := matchCap(vol, req.VolumeCapability); err != nil {
-		return nil, err
-	}
-	if vol.Status.Stage != "staged" || vol.Status.Path != req.StagingTargetPath {
-		return nil, status.Error(codes.FailedPrecondition, "volume must be staged first")
-	}
-	block := vol.Spec.Mode == "Block"
-	source := req.StagingTargetPath
-	if block {
-		source = filepath.Join(source, "block")
-	}
-	if err := checkMount(vol.Name, source, block); err != nil {
-		return nil, err
-	}
-	if req.VolumeCapability.AccessMode.Mode == csi.VolumeCapability_AccessMode_SINGLE_NODE_SINGLE_WRITER {
-		exists, err := mounted(req.TargetPath)
-		if err != nil {
-			return nil, err
-		}
-		if !exists {
-			if err := checkConsumers(vol.Name, req.StagingTargetPath); err != nil {
-				return nil, err
-			}
-		}
-	}
-	if err := bind(d.mount, source, req.TargetPath, block, req.Readonly); err != nil {
+	if err := d.publish(vol, req); err != nil {
 		return nil, err
 	}
 	return &csi.NodePublishVolumeResponse{}, nil
@@ -298,20 +125,7 @@ func (d *Driver) NodeUnpublishVolume(
 		return nil, err
 	}
 	defer unlock()
-	ok, err := mounted(req.TargetPath)
-	if err != nil {
-		return nil, err
-	}
-	if ok {
-		st, err := os.Stat(req.TargetPath)
-		if err != nil {
-			return nil, err
-		}
-		if err := checkMount(req.VolumeId, req.TargetPath, !st.IsDir()); err != nil {
-			return nil, err
-		}
-	}
-	if err := unmount(d.mount, req.TargetPath); err != nil {
+	if err := d.unpublish(req.VolumeId, req.TargetPath); err != nil {
 		return nil, err
 	}
 	return &csi.NodeUnpublishVolumeResponse{}, nil
@@ -335,121 +149,6 @@ func (d *Driver) NodeUnstageVolume(
 	return &csi.NodeUnstageVolumeResponse{}, nil
 }
 
-// unstage is called with the node's per-volume lock held.
-func (d *Driver) unstage(ctx context.Context, id, path string) error {
-	vol, err := d.store.Get(ctx, id)
-	if err != nil && !apierrors.IsNotFound(err) {
-		return err
-	}
-	if err == nil && vol.Status.Node != "" && vol.Status.Node != d.cfg.Node {
-		return status.Error(codes.FailedPrecondition, "volume belongs to another node")
-	}
-	if err == nil && vol.Status.Path != "" && vol.Status.Path != path {
-		return status.Error(codes.FailedPrecondition, "staging path differs")
-	}
-	if _, err := os.Stat(mapper(id)); err == nil {
-		if vol == nil {
-			return status.Error(codes.FailedPrecondition, "cannot verify mapper without volume record")
-		}
-		if _, err := mapperDir(vol); err != nil {
-			return err
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	if err := checkConsumers(id, path); err != nil {
-		return err
-	}
-	// A filesystem may contain a user file named "block". Only remove our device
-	// staging file when it is outside a mounted filesystem and really is ours.
-	fsMounted, err := mounted(path)
-	if err != nil {
-		return err
-	}
-	if !fsMounted {
-		block := filepath.Join(path, "block")
-		isMount, err := mounted(block)
-		if err != nil {
-			return err
-		}
-		if isMount {
-			if err := checkMount(id, block, true); err != nil {
-				return err
-			}
-		}
-		if err := unmount(d.mount, filepath.Join(path, "block")); err != nil {
-			return err
-		}
-	}
-	if fsMounted {
-		if err := checkMount(id, path, false); err != nil {
-			return err
-		}
-	}
-	if err := unmount(d.mount, path); err != nil {
-		return err
-	}
-	if err := closeCrypt(ctx, id); err != nil {
-		return err
-	}
-	if vol != nil {
-		_, err = d.store.Change(ctx, vol.Name, func(v *Volume) error {
-			if v.Status.Node != "" && v.Status.Node != d.cfg.Node {
-				return status.Error(codes.Aborted, "attachment changed")
-			}
-			v.Status.Stage, v.Status.Path = "", ""
-			return nil
-		})
-		if err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// Inspect kernel mounts instead of an in-memory target count, including bind-mounted device files.
-func checkConsumers(id, stage string) error {
-	major, minor, err := deviceID(mapper(id))
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	path, err := filepath.EvalSymlinks(mapper(id))
-	if err != nil {
-		return err
-	}
-	var st unix.Stat_t
-	if err := unix.Stat(path, &st); err != nil {
-		return err
-	}
-	list, err := mount.ParseMountInfo("/proc/self/mountinfo")
-	if err != nil {
-		return err
-	}
-	for _, entry := range list {
-		fs := entry.Major == int(major) && entry.Minor == int(minor)
-		block := entry.Major == int(unix.Major(uint64(st.Dev))) &&
-			entry.Minor == int(unix.Minor(uint64(st.Dev))) &&
-			entry.Root == "/"+filepath.Base(path)
-		if !fs && !block {
-			continue
-		}
-		if entry.MountPoint == stage || entry.MountPoint == filepath.Join(stage, "block") {
-			continue
-		}
-		// /dev mounts expose the device node but are not workload bind mounts.
-		if entry.Root == "/" {
-			if !fs {
-				continue
-			}
-		}
-		return status.Error(codes.FailedPrecondition, "volume still has published mounts")
-	}
-	return nil
-}
-
 func (d *Driver) NodeExpandVolume(
 	ctx context.Context,
 	req *csi.NodeExpandVolumeRequest,
@@ -465,55 +164,16 @@ func (d *Driver) NodeExpandVolume(
 		return nil, err
 	}
 	defer unlock()
-	vol, err := d.nodeVolume(ctx, req.VolumeId)
+	vol, err := d.loadExpand(ctx, req)
 	if err != nil {
 		return nil, err
-	}
-	if req.VolumeCapability != nil {
-		if err := matchCap(vol, req.VolumeCapability); err != nil {
-			return nil, err
-		}
-	}
-	if vol.Status.Stage != "staged" {
-		return nil, status.Error(codes.FailedPrecondition, "volume is not staged")
-	}
-	if req.CapacityRange.GetRequiredBytes() > vol.Status.Bytes {
-		return nil, status.Error(codes.Unavailable, "backing expansion is pending")
-	}
-	if req.CapacityRange.GetLimitBytes() > 0 && vol.Status.Bytes > req.CapacityRange.GetLimitBytes() {
-		return nil, status.Error(codes.OutOfRange, "volume exceeds requested limit")
 	}
 	key, err := secret(req.Secrets)
 	if err != nil {
 		return nil, err
 	}
-	device, err := d.backingDevice(ctx, vol)
-	if err != nil {
+	if err := d.expand(ctx, vol, key); err != nil {
 		return nil, err
-	}
-	size, err := deviceSize(ctx, device)
-	if err != nil {
-		return nil, err
-	}
-	if size < vol.Status.Bytes+HeaderBytes {
-		return nil, status.Error(codes.Unavailable, "backing device expansion is pending")
-	}
-	if err := checkHeader(ctx, device, vol.Spec.UUID); err != nil {
-		return nil, err
-	}
-	if err := openCrypt(ctx, vol, device, key); err != nil {
-		return nil, err
-	}
-	if err := resizeCrypt(ctx, vol.Name, key, vol.Status.Bytes, false); err != nil {
-		return nil, err
-	}
-	if vol.Spec.Mode == "Filesystem" {
-		if err := checkMount(vol.Name, vol.Status.Path, false); err != nil {
-			return nil, err
-		}
-		if _, err := mount.NewResizeFs(d.mount.Exec).Resize(mapper(vol.Name), vol.Status.Path); err != nil {
-			return nil, err
-		}
 	}
 	return &csi.NodeExpandVolumeResponse{CapacityBytes: vol.Status.Bytes}, nil
 }

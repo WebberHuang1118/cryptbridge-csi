@@ -259,22 +259,8 @@ func bind(mounter mount.Interface, source, target string, block, readonly bool) 
 		return err
 	}
 	if ok {
-		if block {
-			if err := sameDevice(source, target); err != nil {
-				return err
-			}
-			return checkReadonly(target, readonly)
-		}
-		a, err := os.Stat(source)
-		if err != nil {
+		if err := checkSource(source, target, block); err != nil {
 			return err
-		}
-		b, err := os.Stat(target)
-		if err != nil {
-			return err
-		}
-		if !os.SameFile(a, b) {
-			return status.Error(codes.AlreadyExists, "target is mounted from a different source")
 		}
 		return checkReadonly(target, readonly)
 	}
@@ -286,6 +272,24 @@ func bind(mounter mount.Interface, source, target string, block, readonly bool) 
 	}
 	if readonly {
 		return mounter.Mount(source, target, "", []string{"bind", "remount", "ro"})
+	}
+	return nil
+}
+
+func checkSource(source, target string, block bool) error {
+	if block {
+		return sameDevice(source, target)
+	}
+	a, err := os.Stat(source)
+	if err != nil {
+		return err
+	}
+	b, err := os.Stat(target)
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(a, b) {
+		return status.Error(codes.AlreadyExists, "target is mounted from a different source")
 	}
 	return nil
 }
