@@ -5,7 +5,7 @@ Workloads request an ordinary PVC and receive an ext4/XFS filesystem or a decryp
 raw block device. The backing CSI driver stores ciphertext and handles its own
 provisioning, replication, and transport.
 
-Development image: `docker.io/webberhuang/cryptbridge-csi:dev-a9a472ed`.
+Development image: `docker.io/webberhuang/cryptbridge-csi:dev-774bd11`.
 
 The initial implementation targets Linux amd64 and Kubernetes 1.36 or newer.
 Backends must provide fresh, empty raw block volumes, immediate binding, and
@@ -177,6 +177,8 @@ namespace. CryptBridge does not copy Secrets between namespaces.
 
 See [architecture](docs/architecture.md) and [recovery](docs/recovery.md) for
 attachment ordering, restart recovery, retention, and node-loss handling.
+The [implementation guide](docs/implementation/README.md) covers device handoff,
+topology, Helm components, and volume lifecycle with architecture and flow diagrams.
 
 ## Build and test
 
@@ -184,7 +186,7 @@ attachment ordering, restart recovery, retention, and node-loss handling.
 make test lint build chart
 make image VERSION=dev-local
 make push VERSION=dev-local
-make integration KUBECONFIG=/path/to/lab.yaml
+make integration KUBECONFIG=/path/to/kubeconfig.yaml
 ```
 
 For a node-restricted LVM backend, run the topology suite. It verifies scheduler
@@ -192,7 +194,7 @@ placement, incompatible-node rejection, block/ext4 encryption and expansion,
 same-node reattachment, and a Longhorn block-volume regression:
 
 ```sh
-python3 tests/topology.py --kubeconfig /path/to/ipxe.yaml \
+python3 tests/topology.py --kubeconfig /path/to/kubeconfig.yaml \
   --base-class lvm --node harvester-node-1 --network-class longhorn
 ```
 
@@ -203,7 +205,7 @@ success. Failed resources remain available for diagnosis. Clean a failed run
 using the printed run ID:
 
 ```sh
-python3 tests/integration.py --kubeconfig /path/to/lab.yaml \
+python3 tests/integration.py --kubeconfig /path/to/kubeconfig.yaml \
   --cleanup --run cb-e2e-EXACT-RUN-ID
 ```
 

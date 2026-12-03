@@ -1,5 +1,8 @@
 # Architecture
 
+For source-level walkthroughs and more diagrams, see the
+[implementation guide](implementation/README.md).
+
 ```mermaid
 flowchart LR
     W[Workload PVC] --> C[CryptBridge CSI]
@@ -74,6 +77,9 @@ export, helper pod, base attachment, backing PVC, then volume record. A volume
 record finalizer prevents accidental garbage collection during this process.
 Controller retries and a bounded reconciliation loop repair helper creation and
 complete requested deletion. They never infer permission to detach from a timeout.
+The controller's backing VA check does not confirm node-side or export-mount
+cleanup; see the [detach guarantees](implementation/lifecycle.md#what-the-attachment-check-guarantees)
+for the current limits, including skip-attach backends.
 
 ## Backend contract
 
