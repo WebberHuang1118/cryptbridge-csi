@@ -15,6 +15,14 @@ CSI topology so Kubernetes schedules the workload on compatible nodes. RWX,
 snapshots, clones, imports, key rotation, Windows, and backing classes using
 `WaitForFirstConsumer` are not implemented.
 
+## Community
+
+CryptBridge CSI is an independent open-source project led by
+[Webber Huang](MAINTAINERS.md). Contributions from individuals and organizations
+are welcome. See [Contributing](CONTRIBUTING.md) for the development workflow,
+[Maintainers](MAINTAINERS.md) for project responsibilities, and
+[Security](SECURITY.md) for private vulnerability reporting.
+
 ## Install
 
 The chart deploys a controller, node DaemonSet, pinned standard CSI sidecars, RBAC,
