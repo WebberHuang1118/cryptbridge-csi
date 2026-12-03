@@ -5,7 +5,7 @@ individuals and organizations are welcome.
 
 | Maintainer | GitHub | Role |
 | --- | --- | --- |
-| Webber Huang | [@WebberHuang1118](https://github.com/WebberHuang1118) | Project owner and lead maintainer |
+| Webber Huang | [@WebberHuang1118](https://github.com/WebberHuang1118) | Organization owner and lead maintainer |
 
 The lead maintainer coordinates project direction, reviews and merges changes,
 manages releases and repository access, and handles private security reports.

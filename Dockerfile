@@ -5,7 +5,7 @@ RUN go mod download
 COPY cmd ./cmd
 COPY internal ./internal
 ARG VERSION=dev
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X github.com/WebberHuang1118/cryptbridge-csi/internal/driver.Version=${VERSION}" -o /cryptbridge ./cmd/cryptbridge
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X github.com/cryptbridge-csi/cryptbridge-csi/internal/driver.Version=${VERSION}" -o /cryptbridge ./cmd/cryptbridge
 
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 RUN apt-get update && apt-get install -y --no-install-recommends \

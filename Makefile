@@ -6,7 +6,7 @@ KUBECONFIG ?= /home/webber/.kube/ipxe.yaml
 .PHONY: build test lint image push chart device-test integration
 build:
 	mkdir -p bin
-	CGO_ENABLED=0 go build -trimpath -ldflags='-X github.com/WebberHuang1118/cryptbridge-csi/internal/driver.Version=$(VERSION)' -o bin/cryptbridge ./cmd/cryptbridge
+	CGO_ENABLED=0 go build -trimpath -ldflags='-X github.com/cryptbridge-csi/cryptbridge-csi/internal/driver.Version=$(VERSION)' -o bin/cryptbridge ./cmd/cryptbridge
 test:
 	go test -race ./...
 lint:

@@ -1,4 +1,4 @@
-module github.com/WebberHuang1118/cryptbridge-csi
+module github.com/cryptbridge-csi/cryptbridge-csi
 
 go 1.26.0
 

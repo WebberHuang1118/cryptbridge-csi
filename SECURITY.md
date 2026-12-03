@@ -2,7 +2,7 @@
 
 ## Report a vulnerability
 
-Use [GitHub private vulnerability reporting](https://github.com/WebberHuang1118/cryptbridge-csi/security/advisories/new)
+Use [GitHub private vulnerability reporting](https://github.com/cryptbridge-csi/cryptbridge-csi/security/advisories/new)
 to contact the maintainers privately. Avoid posting vulnerability details in a
 public issue or pull request before a fix and disclosure have been coordinated.
 If the reporting form is unavailable, open an issue requesting a private contact

@@ -17,9 +17,10 @@ snapshots, clones, imports, key rotation, Windows, and backing classes using
 
 ## Community
 
-CryptBridge CSI is an independent open-source project led by
-[Webber Huang](MAINTAINERS.md). Contributions from individuals and organizations
-are welcome. See [Contributing](CONTRIBUTING.md) for the development workflow,
+CryptBridge CSI is an independent open-source project hosted at
+[cryptbridge-csi/cryptbridge-csi](https://github.com/cryptbridge-csi/cryptbridge-csi)
+and led by [Webber Huang](MAINTAINERS.md). Contributions from individuals and
+organizations are welcome. See [Contributing](CONTRIBUTING.md) for development,
 [Maintainers](MAINTAINERS.md) for project responsibilities, and
 [Security](SECURITY.md) for private vulnerability reporting.
 
@@ -196,6 +197,17 @@ make image VERSION=dev-local
 make push VERSION=dev-local
 make integration KUBECONFIG=/path/to/kubeconfig.yaml
 ```
+
+The default image repository is `docker.io/webberhuang/cryptbridge-csi`.
+`make image` builds locally; `make push` builds and pushes to that repository
+using your Docker credentials. Override `IMAGE` to use your own repository:
+
+```sh
+make push IMAGE=docker.io/YOUR_NAMESPACE/cryptbridge-csi VERSION=dev-local
+```
+
+GitHub CI runs tests and builds the binary, chart, and Docker image. It does not
+push images to a registry.
 
 For a node-restricted LVM backend, run the topology suite. It verifies scheduler
 placement, incompatible-node rejection, block/ext4 encryption and expansion,
